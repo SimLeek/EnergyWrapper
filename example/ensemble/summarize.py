@@ -40,13 +40,15 @@ def main() -> None:
         if a.variant and cfg["variant"] != a.variant:
             continue
         arm = f"{cfg['init']}/{cfg['energy']}" + ("" if cfg["energy"] == "none" else f"/d{cfg['dose']:g}")
+        if cfg.get("reactivity") is not None:
+            arm += f"/r{cfg['reactivity']:g}"
         for r in lines[1:]:
             if r["kind"] != "task_end":
                 continue
             crit = [c for c in r["crit_epoch"] if c is not None]
             rs = r["rate_stats"]
             rows.append({
-                "variant": cfg["variant"], "arm": arm, "init": cfg["init"], "energy": cfg["energy"],
+                "variant": cfg.get("variant", "delay"), "arm": arm, "init": cfg["init"], "energy": cfg["energy"],
                 "dose": cfg["dose"] if cfg["energy"] != "none" else 0, "task": r["task"], "n": len(r["acc_on"]),
                 "on": st.mean(r["acc_on"]), "on_q10": q10(r["acc_on"]), "off": st.mean(r["acc_off"]),
                 "crit": len(crit), "crit_ep": st.median(crit) if crit else None,

@@ -20,6 +20,7 @@ file per variant), not measured on the first call (a zero-init net would set its
 pooled rates (each neuron's mean |h| over its model's mean), clipped at the pool's 0.001 / 0.999 quantiles;
 "lognormal" exp(sigma z - sigma^2 / 2) (mean 1), clipped at z = +-3.09. Every energy arm sets drive_mult =
 div / (div - 1), so a neuron at its own rate sits on the setpoint (actor_objective.apply_rates).
+--reactivity 0 turns off only the setpoint error gradient (the no-setpoint ablation).
 
 Per epoch: each model's test accuracy (sine: share of steps within 0.1; rare: recall of the 1s; else
 accuracy). Per task end: accuracy with energy on and off on a second held-out sequence, the criterion
@@ -65,7 +66,7 @@ def rate_stats(r: torch.Tensor) -> dict:
 
 
 def make_energy(model, kind: str, dose: float, sigma: float, cal_path: Path | None, variant: str, seed0: int,
-                dev: torch.device) -> ScanEnergy | None:
+                dev: torch.device, reactivity: float | None = None) -> ScanEnergy | None:
     """ScanEnergy on model.hidden, one batch row per model, setpoints of `kind` (module docstring)."""
     if kind == "none":
         return None
@@ -92,6 +93,8 @@ def make_energy(model, kind: str, dose: float, sigma: float, cal_path: Path | No
         assert kind == "site", kind
     site.rate = None if r is None else r.to(dev)
     energy.set_dose(cost_scale=dose, noise_scale=dose)
+    if reactivity is not None:  # 0: no setpoint error gradient (fire / shut-off, KLs and wake kept)
+        energy.reactivity = reactivity
     return energy
 
 
@@ -101,6 +104,7 @@ def main() -> None:
     ap.add_argument("--energy", choices=["none", "old", "site", "natural", "lognormal"], required=True)
     ap.add_argument("--dose", type=float, default=1.0)
     ap.add_argument("--sigma", type=float, default=1.0, help="lognormal: sd of ln(rate)")
+    ap.add_argument("--reactivity", type=float, help="setpoint error gradient (default ScanEnergy's; 0 = off)")
     ap.add_argument("--variant", choices=["same", "next"], required=True)
     ap.add_argument("--seeds", type=int, default=32)
     ap.add_argument("--seed0", type=int, default=0)
@@ -121,7 +125,7 @@ def main() -> None:
     model.init(a.init, seeds)
     model.to(dev)
 
-    energy = make_energy(model, a.energy, a.dose, a.sigma, a.cal, a.variant, a.seed0, dev)
+    energy = make_energy(model, a.energy, a.dose, a.sigma, a.cal, a.variant, a.seed0, dev, a.reactivity)
 
     opt = torch.optim.Adam(model.parameters(), lr=1e-3)
     fh = open(a.out, "w")
