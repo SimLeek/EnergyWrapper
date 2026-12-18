@@ -17,12 +17,18 @@ import torch
 from torch import Tensor, nn
 
 
-class EnsembleBasicRNN(nn.Module):
-    """M copies of BasicRNN: h = tanh(W_ih x + b_ih + W_hh h + b_hh), out = W_fc h + b_fc."""
+ACTS = {"tanh": torch.tanh, "softplus": nn.functional.softplus,
+        "leaky_relu": lambda v: nn.functional.leaky_relu(v, 0.01), "relu": torch.relu}
 
-    def __init__(self, m: int, input_size: int, hidden_size: int, output_size: int):
+
+class EnsembleBasicRNN(nn.Module):
+    """M copies of BasicRNN: h = act(W_ih x + b_ih + W_hh h + b_hh), out = W_fc h + b_fc. act is tanh as
+    BasicRNN; the others (ACTS) are for rate_shape.py's question, whether a non-saturating nonlinearity
+    gives lognormal rates on its own."""
+
+    def __init__(self, m: int, input_size: int, hidden_size: int, output_size: int, act: str = "tanh"):
         super().__init__()
-        self.m, self.hidden_size = m, hidden_size
+        self.m, self.hidden_size, self.act = m, hidden_size, ACTS[act]
         self.w_ih = nn.Parameter(torch.zeros(m, hidden_size, input_size))
         self.b_ih = nn.Parameter(torch.zeros(m, hidden_size))
         self.w_hh = nn.Parameter(torch.zeros(m, hidden_size, hidden_size))
@@ -59,7 +65,7 @@ class EnsembleBasicRNN(nn.Module):
         (one-step backprop: each call trains on its own step)."""
         h = h.detach()
         pre = (torch.bmm(self.w_ih, x[..., None]) + torch.bmm(self.w_hh, h[..., None]))[..., 0] + self.b_ih + self.b_hh
-        h = self.hidden(torch.tanh(pre))
+        h = self.hidden(self.act(pre))
         return torch.bmm(self.w_fc, h[..., None])[..., 0] + self.b_fc, h
 
 

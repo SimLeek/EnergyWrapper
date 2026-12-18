@@ -44,7 +44,7 @@ ROOT = Path(__file__).resolve().parents[2]  # the repo root (energywrap)
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from ensemble_rnn import OUTPUT_SIZES, TASKS, EnsembleBasicRNN, task_batch  # noqa: E402
+from ensemble_rnn import ACTS, OUTPUT_SIZES, TASKS, EnsembleBasicRNN, task_batch  # noqa: E402
 
 from energywrap.scan_energy import DENSITY_RANGE, ScanEnergy, ScanSite  # noqa: E402
 from old_energy import OldEnergyEnsemble  # noqa: E402
@@ -109,6 +109,7 @@ def main() -> None:
     ap.add_argument("--seeds", type=int, default=32)
     ap.add_argument("--seed0", type=int, default=0)
     ap.add_argument("--hidden", type=int, default=64)
+    ap.add_argument("--act", choices=list(ACTS), default="tanh", help="hidden nonlinearity (BasicRNN: tanh)")
     ap.add_argument("--epochs", type=int, default=200)
     ap.add_argument("--T", type=int, default=150)
     ap.add_argument("--tasks", nargs="+", default=list(TASKS))
@@ -121,7 +122,7 @@ def main() -> None:
     torch.manual_seed(a.seed0)  # energy's noise
     M, H = a.seeds, a.hidden
     seeds = [a.seed0 + j for j in range(M)]
-    model = EnsembleBasicRNN(M, 2, H, max(OUTPUT_SIZES.values())).to(dev)
+    model = EnsembleBasicRNN(M, 2, H, max(OUTPUT_SIZES.values()), a.act).to(dev)
     model.init(a.init, seeds)
     model.to(dev)
 
