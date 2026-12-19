@@ -32,6 +32,11 @@ to pass through the activation to reach the weights, and a dead ReLU passes none
 dead. In the ensemble RNN test, energy revived zero- and seizure-initialised RNNs with leaky ReLU,
 softplus and tanh, but zero-initialised ReLU stayed fully dead with or without it.
 
+## Self-tuning
+
+Energy's dose, activation mean and KL weight set per model from the task loss (being tested): methods and
+sources in [docs/self-tuning-sources.md](docs/self-tuning-sources.md).
+
 ## Possible research
 
 Ideas that came up while testing, not planned work.
