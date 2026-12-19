@@ -91,7 +91,7 @@ def activation_mean(act: str = "tanh") -> float:
 def make_energy(model, kind: str, dose: float, sigma: float, cal_path: Path | None, variant: str, seed0: int,
                 dev: torch.device, reactivity: float | None = None, rate_tau: float = 1e4,
                 self_bounds: tuple[float, float] = (0.1, 10.0), mean_mult: float = 1.0,
-                act: str = "tanh", precision: float | None = None) -> ScanEnergy | None:
+                act: str = "tanh", precision: float | None = None, rate_source: str = "out") -> ScanEnergy | None:
     """ScanEnergy on model.hidden, one batch row per model, setpoints of `kind` (module docstring)."""
     if kind == "none":
         return None
@@ -121,6 +121,7 @@ def make_energy(model, kind: str, dose: float, sigma: float, cal_path: Path | No
     elif kind == "self":
         site.rate_tau = rate_tau
         site.rate_floor, site.rate_ceiling = self_bounds
+        site.rate_source = rate_source
     else:
         assert kind == "site", kind
     site.rate = None if r is None else r.to(dev)
@@ -154,6 +155,13 @@ def add_level_args(ap) -> None:
     ap.add_argument("--meta-trace", type=float, default=0.99, help="meta_kl_trace: the trace's decay per step")
     ap.add_argument("--meta-lr", type=float, default=1e-3, help="meta_kl: Adam step on log KL weight per step")
     ap.add_argument("--ac-window", type=int, default=100, help="actor-critic: steps per action")
+    ap.add_argument("--ac-sigma-floor", type=float, default=0.05, help="actor-critic: least exploration sd")
+    ap.add_argument("--ac-mu-leak", type=float, default=0.0, help="actor-critic: pull toward the start per window")
+    ap.add_argument("--ac-reset-ratio", type=float, default=0.0,
+                    help="actor-critic: a window loss this many times its running average resets exploration and "
+                         "critic (0 = never)")
+    ap.add_argument("--rate-source", choices=["out", "in"], default="out",
+                    help="self: the setpoint averages energy's output (forced firing counts) or its input")
 
 
 class _Ctls:
@@ -194,7 +202,7 @@ class _Ctls:
         return out
 
     def quantiles(self) -> dict:
-        return {k: v for k, v in self.stats().items() if k.endswith("_q10_med_q90")}
+        return {k: v for k, v in self.stats().items() if k.endswith(("_q10_med_q90", "_med", "_total"))}
 
 
 def make_level(a, energy, M: int, dev, model=None, opt=None) -> _Ctls | None:
@@ -212,7 +220,8 @@ def make_level(a, energy, M: int, dev, model=None, opt=None) -> _Ctls | None:
         bounds = {"dose": (1.0, 0.01 / a.dose, 10.0 / a.dose), "mean": (1.0, 0.1, 10.0), "kl": (1.0, 1e-3, 1e2)}
         names = {"ac_dose": ["dose"], "ac_mean": ["mean"], "ac_dose_mean": ["dose", "mean"], "ac_kl": ["kl"]}[a.tune]
         ctls.append(ActorCritic(energy, M, {k: bounds[k] for k in names}, window=a.ac_window, seed=a.seed0,
-                                device=dev))
+                                device=dev, sigma_floor=a.ac_sigma_floor, mu_leak=a.ac_mu_leak,
+                                reset_ratio=a.ac_reset_ratio))
     if not (a.level_ctl == "fixed" and a.level_start == 1.0):
         ctls.append(LevelController(energy.sites[0], M, a.level_ctl, a.level_start, a.level_window,
                                     a.level_sigma, a.level_lr, seed=a.seed0, device=dev))
@@ -256,7 +265,7 @@ def main() -> None:
     model.to(dev)
 
     energy = make_energy(model, a.energy, a.dose, a.sigma, a.cal, a.variant, a.seed0, dev, a.reactivity,
-                         a.rate_tau, (a.self_floor, a.self_ceiling), a.mean_mult, a.act, a.precision)
+                         a.rate_tau, (a.self_floor, a.self_ceiling), a.mean_mult, a.act, a.precision, a.rate_source)
 
     opt = torch.optim.Adam(model.parameters(), lr=1e-3)
     ctl = make_level(a, energy, M, dev, model, opt)

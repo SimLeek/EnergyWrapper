@@ -75,7 +75,7 @@ def main() -> None:
     model.init(a.init, seeds)
     model.to(dev)
     energy = make_energy(model, a.energy, a.dose, a.sigma, a.cal, "delay", a.seed0, dev, a.reactivity, a.rate_tau,
-                         (a.self_floor, a.self_ceiling), a.mean_mult, a.act, a.precision)
+                         (a.self_floor, a.self_ceiling), a.mean_mult, a.act, a.precision, a.rate_source)
     opt = torch.optim.Adam(model.parameters(), lr=1e-3)
     ctl = make_level(a, energy, M, dev, model, opt)
     g = torch.Generator().manual_seed(77_000 + a.seed0)
@@ -141,6 +141,13 @@ def main() -> None:
                     s.copy_(s0)
         return res
 
+    def setpoint_q():
+        if isinstance(energy, OldEnergyEnsemble) or energy is None or energy.sites[0].rate_tau is None:
+            return {}
+        r = energy.sites[0].rate.view(M, H).median(1).values.float().cpu()
+        return {"setpoint_med_log10_q10_med_q90": [round(float(v), 3) for v in torch.quantile(
+            r.log10(), torch.tensor([0.1, 0.5, 0.9]))]}
+
     for ep in range(a.quiet_epochs):  # the task switch's first task: keep the hidden state silent
         run_seq(bits(M, a.T, g, dev), train=True, quiet=True)
         qrow = {"kind": "quiet_epoch", "epoch": ep}
@@ -150,8 +157,10 @@ def main() -> None:
         if energy is not None:
             energy.forced_share()
         qrow["mean_abs_h"] = [round(float(v), 5) for v in hs_q.mean((0, 2))]
-        if ctl is not None and ep % 10 == 0:
-            qrow.update(ctl.quantiles())
+        if ep % 10 == 0:
+            qrow.update(setpoint_q())
+            if ctl is not None:
+                qrow.update(ctl.quantiles())
         fh.write(json.dumps(qrow) + "\n")
     forced = 0.0
     for ep in range(a.epochs):
@@ -168,8 +177,10 @@ def main() -> None:
         k = k + adv.long()
         consec = torch.where(adv, torch.zeros_like(consec), consec)
         erow = {"kind": "epoch", "epoch": ep, "k": k.tolist(), "acc": [round(float(v), 4) for v in acc]}
-        if ctl is not None and ep % 10 == 0:
-            erow.update(ctl.quantiles())
+        if ep % 10 == 0:
+            erow.update(setpoint_q())
+            if ctl is not None:
+                erow.update(ctl.quantiles())
         fh.write(json.dumps(erow) + "\n")
         if ep % 100 == 0:
             kp = torch.tensor([len(p) for p in passed]).float()

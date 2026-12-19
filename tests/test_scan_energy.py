@@ -742,3 +742,25 @@ def test_energy_gradient_parts_add_up_and_precision_mult_scales_only_the_kl_per_
     torch.testing.assert_close(kl_pm, kl * torch.tensor([3.0, 1.0])[:, None, None])
     _, rest_pm = _knob_run(_H2, precision_mult=torch.tensor([3.0, 1.0]), parts={"sp", "wake"}, upstream=0.0)
     torch.testing.assert_close(rest_pm, rest)
+
+
+def _source_run(source):
+    site = ScanSite(nn.Identity(), mean=1.0, cost=0.5)
+    en = ScanEnergy([site])
+    site.rate_tau, site.rate_floor, site.rate_source = 10.0, 0.1, source
+    en.set_dose(cost_scale=30.0, noise_scale=0.0)
+    with torch.no_grad():
+        site.module(torch.zeros(1, 1, 4))  # creates the setpoints
+        site.rate = torch.full((4,), 0.1)  # a setpoint at its floor (after a quiet task)
+        for _ in range(40):
+            y = site.module(torch.ones(1, 5, 4))
+    en.remove()
+    return site.rate, y
+
+
+def test_rate_source_in_lets_a_shut_off_neuron_raise_its_setpoint():
+    r_out, y_out = _source_run("out")
+    assert float(y_out.abs().max()) < 0.5  # shut off: activity reads 10x its floor setpoint
+    assert float(r_out.max()) < 0.2  # its own silence holds the setpoint at the floor
+    r_in, _ = _source_run("in")
+    assert float(r_in.min()) > 0.8  # follows the neuron's own activity (1) instead

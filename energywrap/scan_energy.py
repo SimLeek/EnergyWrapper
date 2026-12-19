@@ -310,6 +310,9 @@ class ScanSite:
     # Updates only while ScanEnergy.adapt_rates is True, never on a checkpoint recompute. Not CUDA-graph
     # safe (a new tensor per call).
     rate_tau: float | None = None
+    # what the self-set setpoint averages: "out" energy's output (forced firing counts, a shut-off counts as
+    # silence), "in" energy's input (the neuron's own activity, so a shut-off cannot hold its own setpoint down)
+    rate_source: str = "out"
     rate_floor: float = 0.1
     rate_ceiling: float = 10.0
     # layer level: a multiplier on the whole site's setpoints, () or (b,) (one per batch row when rows are
@@ -589,7 +592,9 @@ class ScanEnergy:
         if site.rate_tau is not None and self.adapt_rates and not recompute:
             # running average of each neuron's output activity over the site mean, t tokens at once; a new
             # tensor (the old one is saved for this call's backward)
-            act = (out.detach().float() / site.scale).abs()
+            assert site.rate_source in ("out", "in"), site.rate_source
+            src = out if site.rate_source == "out" else (x if rate is None else x * rate)
+            act = (src.detach().float() / site.scale).abs()
             if lvl is not None:
                 act = act / lvl.float()  # the setpoints are relative to the level
             act = act.mean(0) / site.mean

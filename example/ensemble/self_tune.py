@@ -17,6 +17,11 @@ Sources: docs/self-tuning-sources.md.
   lr_mu * A * eps * sigma (the natural gradient of log pi for a Gaussian mean) and log sigma by
   lr_sigma * A * (eps^2 - 1) / 2, A = delta over its running sd. The mean and the drawn value stay in
   [lo, hi]. Testing uses exp(mu).
+  Bounce-back options (the task switch): sigma_floor, the least exploration kept (default 0.05);
+  mu_leak, a pull of mu toward its start per window (a continuous limit; 0 = none); reset_ratio, when a
+  window's loss rises above its running average (over 20 windows) by more than this factor (a new, harder
+  task), sigma goes back to sigma0 and the critic and advantage scale restart (mu kept; 0 = never). Only a
+  rise resets: a falling loss is learning.
 """
 
 from __future__ import annotations
@@ -113,14 +118,20 @@ class MetaKL:
 class ActorCritic:
     def __init__(self, energy, m: int, knobs: dict[str, tuple[float, float, float]], window: int = 100,
                  gamma: float = 0.9, sigma0: float = 0.3, lr_mu: float = 0.1, lr_sigma: float = 0.05,
-                 lr_critic: float = 0.05, seed: int = 0, device="cpu"):
+                 lr_critic: float = 0.05, seed: int = 0, device="cpu", sigma_floor: float = 0.05,
+                 mu_leak: float = 0.0, reset_ratio: float = 0.0):
         """knobs: name -> (start, lo, hi), multipliers."""
         self.energy, self.window, self.gamma = energy, window, gamma
         self.lr_mu, self.lr_sigma, self.lr_critic = lr_mu, lr_sigma, lr_critic
+        self.sigma0, self.sigma_floor, self.mu_leak = sigma0, sigma_floor, mu_leak
+        self.reset_log = math.log(reset_ratio) if reset_ratio > 0 else 0.0
+        self.s_avg: Tensor | None = None
+        self.resets = torch.zeros(m, device=device)
         self.names = list(knobs)
         self.lo = torch.tensor([math.log(knobs[k][1]) for k in self.names], device=device)[:, None]
         self.hi = torch.tensor([math.log(knobs[k][2]) for k in self.names], device=device)[:, None]
         self.mu = torch.tensor([math.log(knobs[k][0]) for k in self.names], device=device)[:, None].repeat(1, m)
+        self.mu0 = self.mu.clone()
         self.log_sigma = torch.full_like(self.mu, math.log(sigma0))
         self.w = torch.zeros(m, device=device)
         self.c = torch.zeros(m, device=device)
@@ -161,10 +172,22 @@ class ActorCritic:
             a = (delta / self.adv_var.sqrt().clamp_min(1e-8)).clamp(-5, 5)
             sig = self.log_sigma.exp()
             self.mu += self.lr_mu * a[None] * self.eps * sig
+            if self.mu_leak > 0:
+                self.mu += self.mu_leak * (self.mu0 - self.mu)
             self.mu.copy_(torch.maximum(torch.minimum(self.mu, self.hi), self.lo))
             self.log_sigma += self.lr_sigma * a[None] * (self.eps ** 2 - 1) / 2
-            self.log_sigma.clamp_(math.log(0.05), math.log(1.0))
+            self.log_sigma.clamp_(math.log(self.sigma_floor), math.log(1.0))
+            if self.reset_log > 0:
+                hit = (s - self.s_avg) > self.reset_log  # (m,): the loss rose: a new task for that model
+                self.s_avg = torch.where(hit, s, self.s_avg)
+                if bool(hit.any()):
+                    self.log_sigma[:, hit] = math.log(self.sigma0)
+                    self.w[hit] = 0.0
+                    self.c[hit] = 0.0
+                    self.adv_var[hit] = 1.0
+                    self.resets += hit.float()
         self.s_prev = s
+        self.s_avg = s.clone() if self.s_avg is None else self.s_avg + 0.05 * (s - self.s_avg)
         self._draw()
 
     def center(self) -> None:
@@ -181,4 +204,6 @@ class ActorCritic:
             out[f"{name}_mult_log10_q10_med_q90"] = [round(float(v), 3) for v in q]
             out[f"{name}_mult"] = [round(float(v), 6) for v in (lv * math.log(10)).exp()]
             out[f"{name}_sigma_med"] = round(float(self.log_sigma[k].exp().median()), 4)
+        out["ac_critic_w_med"] = round(float(self.w.median()), 4)
+        out["ac_resets_total"] = int(self.resets.sum())
         return out
