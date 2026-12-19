@@ -25,6 +25,10 @@ neuron at its own rate sits on the setpoint whatever its rate: a few busy neuron
 allowed, and only a neuron's own deviations move its energy. Rates are clipped to a floor and ceiling (a
 0 setpoint would let a neuron stay off, an infinite one let it stay on).
 
+Activations: the site's activation must have a gradient below zero (tanh, leaky ReLU, softplus, GELU,
+SiLU). Plain ReLU is not supported: energy's own gradients reach the weights through the activation, and
+a dead ReLU neuron passes none, so forcing it never teaches it to fire.
+
 The dynamics run as a Triton kernel on GPUs where it launches, and as `energy_scan_reference` (plain
 torch) elsewhere; they are tested equal.
 """

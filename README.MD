@@ -23,6 +23,15 @@ Post training on a wrapped neural network:
 [![RNN plot](plots/rnn_error_plot_zero_copy_wrapped.png)]()
 I'm pretty sure they overfit, but they didn't output the same thing over and over again, unlike the other RNNs.
 
+## Supported activations
+
+Energy works on activations that keep a gradient below zero: tanh, leaky ReLU, softplus, GELU, SiLU and
+the like. Plain ReLU (and anything else that is flat at zero below zero) is not supported. Energy forces
+a neuron's output, but the gradient it sends back (the setpoint error and the wake gradient) still has
+to pass through the activation to reach the weights, and a dead ReLU passes none, so a dead neuron stays
+dead. In the ensemble RNN test, energy revived zero- and seizure-initialised RNNs with leaky ReLU,
+softplus and tanh, but zero-initialised ReLU stayed fully dead with or without it.
+
 ## Installation
 
 ### Local Development (Editable Install)
