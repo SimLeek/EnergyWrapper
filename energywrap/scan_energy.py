@@ -1,4 +1,5 @@
 """The energy system from sili_quartz (sili_quartz/energy/energy_scan.py, ScanEnergy), self-contained.
+Synced with sili_quartz 75c3ec2.
 
 Each neuron of a site (a module's output, (B, T, n) or (B, n) per step) keeps an energy e per batch row:
 
@@ -24,6 +25,15 @@ a neuron of mean activity r x mean settles at energy decay_div * (1 - r / drive_
 neuron at its own rate sits on the setpoint whatever its rate: a few busy neurons and many quiet ones are
 allowed, and only a neuron's own deviations move its energy. Rates are clipped to a floor and ceiling (a
 0 setpoint would let a neuron stay off, an infinite one let it stay on).
+
+Self-set setpoints (ScanSite.rate_tau): no reference network. Each neuron's setpoint starts at the site's
+and follows its own activity as a running average over rate_tau tokens, clipped to [rate_floor,
+rate_ceiling]. The site mean can then be the activation's own E|act(z)|, z ~ N(0, 1) (tanh 0.556).
+
+Per-model knobs, for an ensemble of models in the batch (rows_independent): ScanSite.level (setpoints),
+ScanSite.dose_mult (dose), ScanSite.mean_mult (activation mean) and ScanEnergy.precision_mult (KL weight),
+each () or (b,). ScanEnergy.inject_parts picks which of the added gradients ("sp", "wake", "kl") the
+backward adds (the KL weight's hypergradient, example/ensemble/self_tune.py, needs them apart).
 
 Activations: the site's activation must have a gradient below zero (tanh, leaky ReLU, softplus, GELU,
 SiLU). Plain ReLU is not supported: energy's own gradients reach the weights through the activation, and
@@ -136,10 +146,14 @@ DENSITY_RANGE = (0.02, 0.8)  # a measured KL density is clamped here (<= 0.8 p, 
 
 def energy_scan_reference(h: Tensor, e: Tensor, noise: Tensor, dose: Tensor, scale: float = 1.0,
                           want_c: bool = False):
-    """h, noise: (T, M); e: (M,) state, updated in place; dose: [drive, cost, decay, exploration].
+    """h, noise: (T, M); e: (M,) state, updated in place; dose: [drive, cost, decay, exploration], (4,)
+    or (4, M) (a dose per column, e.g. per model: ScanSite.dose_mult).
     Returns gate (T, M) in h's dtype and const (T, M) in h's dtype; with want_c also
     c (T, M) float32 = e * (1 - decay) + drive + noise, the energy before the token's activity cost."""
-    drive, cost, decay, expl = (float(v) for v in dose)
+    if dose.dim() == 2:
+        drive, cost, decay, expl = (v.float() for v in dose)
+    else:
+        drive, cost, decay, expl = (float(v) for v in dose)
     gates, consts, cs = [], [], []
     for t in range(h.shape[0]):
         x = h[t].float() / scale
@@ -160,14 +174,16 @@ def energy_scan_reference(h: Tensor, e: Tensor, noise: Tensor, dose: Tensor, sca
 
 if triton is not None:
     @triton.jit
-    def _energy_scan_kernel(h_ptr, noise_ptr, e_ptr, gate_ptr, const_ptr, dose_ptr, c_ptr, T, M, scale,
+    def _energy_scan_kernel(h_ptr, noise_ptr, e_ptr, gate_ptr, const_ptr, dose_ptr, c_ptr, T, M, scale, DR, DS,
                             BLOCK: tl.constexpr, STORE_C: tl.constexpr):
+        # dose[k] at dose_ptr + k * DR + column * DS: (4,) is DR 1, DS 0; (4, M) is DR M, DS 1
         offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
         mask = offs < M
-        drive = tl.load(dose_ptr + 0)
-        cost = tl.load(dose_ptr + 1)
-        decay = tl.load(dose_ptr + 2)
-        expl = tl.load(dose_ptr + 3)
+        dcol = tl.where(mask, offs, 0) * DS
+        drive = tl.load(dose_ptr + 0 * DR + dcol)
+        cost = tl.load(dose_ptr + 1 * DR + dcol)
+        decay = tl.load(dose_ptr + 2 * DR + dcol)
+        expl = tl.load(dose_ptr + 3 * DR + dcol)
         e = tl.load(e_ptr + offs, mask=mask, other=0.0)
         for t in range(T):
             x = tl.load(h_ptr + t * M + offs, mask=mask, other=0.0).to(tl.float32) / scale
@@ -198,12 +214,14 @@ def _triton_runs(device: torch.device) -> bool:
     idx = device.index if device.index is not None else torch.cuda.current_device()
     if idx not in _TRITON_OK:
         try:
-            z = torch.zeros(1, 1, device=device)
-            _energy_scan_kernel[(1,)](z, z, torch.zeros(1, device=device), torch.empty_like(z), torch.empty_like(z),
-                                      torch.zeros(4, device=device), z, 1, 1, 1.0, BLOCK=256, STORE_C=False)
-            torch.cuda.synchronize(device)
+            with torch.cuda.device(idx):  # Triton launches on the current device
+                z = torch.zeros(1, 1, device=device)
+                _energy_scan_kernel[(1,)](z, z, torch.zeros(1, device=device), torch.empty_like(z), torch.empty_like(z),
+                                          torch.zeros(4, device=device), z, 1, 1, 1.0, 1, 0, BLOCK=256,
+                                          STORE_C=False)
+                torch.cuda.synchronize(device)
             _TRITON_OK[idx] = True
-        except RuntimeError as err:
+        except (RuntimeError, ValueError) as err:
             import warnings
             warnings.warn(f"energy_scan: Triton kernel does not run on {device} ({err}); using the torch loop")
             _TRITON_OK[idx] = False
@@ -216,12 +234,16 @@ def energy_scan(h: Tensor, e: Tensor, noise: Tensor, dose: Tensor, scale: float 
         return energy_scan_reference(h, e, noise, dose, scale, want_c)
     h = h.contiguous()
     T, M = h.shape
+    dose = dose.contiguous()
+    assert dose.shape in ((4,), (4, M)), f"dose {tuple(dose.shape)}: expected (4,) or (4, {M})"
+    dr, ds = (M, 1) if dose.dim() == 2 else (1, 0)
     gate = torch.empty_like(h)
     const = torch.empty_like(h)
     c = torch.empty((T, M), device=h.device, dtype=torch.float32) if want_c else gate
     block = 256
-    _energy_scan_kernel[(triton.cdiv(M, block),)](h, noise, e, gate, const, dose, c, T, M, float(scale),
-                                                 BLOCK=block, STORE_C=want_c)
+    with torch.cuda.device(h.device):  # Triton launches on the current device
+        _energy_scan_kernel[(triton.cdiv(M, block),)](h, noise, e, gate, const, dose, c, T, M, float(scale),
+                                                     dr, ds, BLOCK=block, STORE_C=want_c)
     return (gate, const, c) if want_c else (gate, const)
 
 
@@ -243,6 +265,11 @@ class _AddGrad(torch.autograd.Function):
         owner = ctx.owner
         if not owner.inject:
             return g, None, None, None, None, None
+        parts = owner.inject_parts
+        if parts is not None:  # only some of energy's gradients (e.g. the KL's alone, for a hypergradient)
+            sp = sp if "sp" in parts else sp[:0]
+            wake = wake if "wake" in parts else wake[:0]
+            kl = kl if "kl" in parts else kl[:0]
         extra = wake.to(g.dtype) if wake.numel() else torch.zeros_like(g)
         if kl.numel():
             extra = extra + kl.to(g.dtype)
@@ -275,6 +302,28 @@ class ScanSite:
     # None = one setpoint per site. (b * n,) instead: one vector per batch row, batch-major (an ensemble of
     # independent models in the batch, ScanEnergy.rows_independent).
     rate: Tensor | None = None
+    # self-set per-neuron setpoints (no reference network): with rate_tau set, each neuron's setpoint follows
+    # its own output activity (after energy, so forced firing counts; over the site mean) as a running
+    # average with a time constant of rate_tau tokens, clipped to [rate_floor, rate_ceiling]. It starts at
+    # the site setpoint (rate 1) and replaces `rate`. rate_tau should be far longer than the dose's
+    # integration time, so energy still resists fast swings while each neuron settles at its own rate.
+    # Updates only while ScanEnergy.adapt_rates is True, never on a checkpoint recompute. Not CUDA-graph
+    # safe (a new tensor per call).
+    rate_tau: float | None = None
+    rate_floor: float = 0.1
+    rate_ceiling: float = 10.0
+    # layer level: a multiplier on the whole site's setpoints, () or (b,) (one per batch row when rows are
+    # independent models), e.g. set by an outer controller on task loss. Scales the activity the setpoints
+    # ask for (and a forced output), not the dose: drive stays cost x mean. None = 1. Must stay > 0.
+    level: Tensor | None = None
+    # dose multiplier per model (batch row), () or (b,): scales drive, cost, decay and exploration together
+    # on top of ScanEnergy.set_dose, as set_dose(m, m) would for that row alone. None = 1. Must stay >= 0.
+    dose_mult: Tensor | None = None
+    # activation mean multiplier per model (batch row), () or (b,): that row's site mean is mean x mean_mult,
+    # so it scales the drive and decay (the activity energy balances at), the KL's soft activity threshold and
+    # the self-set setpoints' normalisation. Exploration noise stays as is (capped at 0.001 at any usual
+    # dose). None = 1. Must stay > 0.
+    mean_mult: Tensor | None = None
 
 
 class ScanEnergy:
@@ -303,6 +352,7 @@ class ScanEnergy:
         # setpoint error and both KLs are summed over rows instead of averaged, so every row gets the
         # gradient it would get alone. False: rows are samples of one model (the default).
         self.rows_independent = False
+        self.adapt_rates = True  # self-set setpoints (ScanSite.rate_tau) follow activity while True
         self.seen_entries = 0  # entries seen since the last forced_share()
         # setpoint error (as energy.EnergyDynamics): with reactivity > 0 and grad enabled, each call adds
         # reactivity / 2 * sum over units of (c - cost * |x| - setpoint)^2, averaged over the call's
@@ -327,6 +377,11 @@ class ScanEnergy:
         # moved by the setpoint alone (as intended: energy-driven exploration), at Adam's full step size
         self.share_stats: dict[int, list[Tensor]] = {}
         self.inject = True  # False: the backward adds no energy gradients (a second backward, _AddGrad)
+        # a subset of {"sp", "wake", "kl"}: the backward adds only those of energy's gradients; None = all
+        self.inject_parts: set[str] | None = None
+        # KL weight per model (batch row, rows_independent), (b,): multiplies both KLs' gradient for that row
+        # on top of precision (each row's KL terms touch only its own entries). None = 1. Must stay >= 0.
+        self.precision_mult: Tensor | None = None
         # both KLs (population_kl and unit_kl above), on a soft count: a kept
         # entry counts soft_active(|x| / (scale * mean)), a fired or held shut-off entry counts 1 with no
         # gradient (its output is a constant). Rows = tokens x batch rows, units = the site's neurons.
@@ -438,6 +493,12 @@ class ScanEnergy:
         x = h.transpose(0, 1).reshape(t, b * n)
         self.seen_entries += t * b * n
         rate = None
+        if site.rate_tau is not None:
+            assert 0.0 < site.rate_floor <= 1.0 <= site.rate_ceiling < float("inf"), \
+                f"site {i}: self-set rate bounds must hold the start (1): {site.rate_floor}, {site.rate_ceiling}"
+            k = b * n if self.rows_independent else n
+            if site.rate is None or site.rate.numel() != k:
+                site.rate = torch.ones(k, device=h.device, dtype=torch.float32)  # start at the site setpoint
         if site.rate is not None:
             if site.rate.device != x.device:  # once, on the first (eager) call: no host copy under CUDA graph capture
                 site.rate = site.rate.to(x.device)
@@ -445,7 +506,28 @@ class ScanEnergy:
             if rate.numel() != b * n:
                 assert rate.numel() == n, f"site {i}: rate has {rate.numel()} entries, expected {n} or {b * n}"
                 rate = rate.repeat(b)  # (b * n,), rows are batch-major
+        lvl = None
+        if site.level is not None:
+            lvl = site.level.to(device=x.device, dtype=x.dtype).reshape(-1)
+            assert lvl.numel() in (1, b), f"site {i}: level has {lvl.numel()} entries, expected 1 or {b}"
+            lvl = lvl.repeat_interleave(n) if lvl.numel() == b else lvl.expand(b * n)
+            rate = lvl if rate is None else rate * lvl
+        if rate is not None:
             x = x / rate
+        dose = self.doses[i]
+        if site.dose_mult is not None:
+            dm = site.dose_mult.to(device=x.device, dtype=torch.float32).reshape(-1)
+            assert dm.numel() in (1, b), f"site {i}: dose_mult has {dm.numel()} entries, expected 1 or {b}"
+            dm = dm.repeat_interleave(n) if dm.numel() == b else dm.expand(b * n)
+            dose = dose[:, None] * dm[None, :]  # (4, b * n)
+        mm = None
+        if site.mean_mult is not None:
+            mm = site.mean_mult.to(device=x.device, dtype=torch.float32).reshape(-1)
+            assert mm.numel() in (1, b), f"site {i}: mean_mult has {mm.numel()} entries, expected 1 or {b}"
+            mm = mm.repeat_interleave(n) if mm.numel() == b else mm.expand(b * n)
+            on = torch.tensor([1.0, 0.0, 1.0, 0.0], device=x.device)[:, None]  # drive and decay only
+            dose = (dose if dose.dim() == 2 else dose[:, None]) * (1 + on * (mm[None, :] - 1))
+        recompute = False
         if self.step_seed is None:
             noise = torch.randn(t, b * n, device=h.device, dtype=torch.float32)
         else:
@@ -453,6 +535,7 @@ class ScanEnergy:
                 self.snapshots[i] = self.states[i].clone()
             else:
                 self.states[i].copy_(self.snapshots[i])
+                recompute = True
             gen = torch.Generator(device=h.device).manual_seed(self.step_seed * 1000 + i)
             noise = torch.randn(t, b * n, device=h.device, dtype=torch.float32, generator=gen)
         tracing = self.trace_sites is not None and i in self.trace_sites and b == 1 and not one_step
@@ -467,8 +550,8 @@ class ScanEnergy:
         want_c = want_aux or want_wake or (tracing and self.trace_mode == "setpoint")
         c = None
         if want_c:
-            gate, const, c = energy_scan(x.detach(), self.states[i], noise, self.doses[i], site.scale, want_c=True)
-            cost = self.doses[i][1]
+            gate, const, c = energy_scan(x.detach(), self.states[i], noise, dose, site.scale, want_c=True)
+            cost = dose[1]
             sp_g = wake_g = x.new_zeros(0, dtype=torch.float32)
             if want_aux:
                 # energy's setpoint error reactivity/2 * (c - cost*|x| - setpoint)^2: its gradient wrt x,
@@ -488,9 +571,9 @@ class ScanEnergy:
             if sp_g.numel() or wake_g.numel():
                 x = _AddGrad.apply(x, sp_g, wake_g, x.new_zeros(0, dtype=torch.float32), self, i)
         else:
-            gate, const = energy_scan(x.detach(), self.states[i], noise, self.doses[i], site.scale)
+            gate, const = energy_scan(x.detach(), self.states[i], noise, dose, site.scale)
         if want_kl:
-            kl_g = self._kl_grad(i, x.detach(), gate, const, t, b, n)
+            kl_g = self._kl_grad(i, x.detach(), gate, const, t, b, n, mm)
             x = _AddGrad.apply(x, x.new_zeros(0, dtype=torch.float32), x.new_zeros(0, dtype=torch.float32), kl_g,
                                self, i)
         if not self.effects:
@@ -503,6 +586,19 @@ class ScanEnergy:
             out = x * gate + const
         if rate is not None:
             out = out * rate  # back to the neuron's own units
+        if site.rate_tau is not None and self.adapt_rates and not recompute:
+            # running average of each neuron's output activity over the site mean, t tokens at once; a new
+            # tensor (the old one is saved for this call's backward)
+            act = (out.detach().float() / site.scale).abs()
+            if lvl is not None:
+                act = act / lvl.float()  # the setpoints are relative to the level
+            act = act.mean(0) / site.mean
+            if mm is not None:
+                act = act / mm
+            if site.rate.numel() == n and b > 1:
+                act = act.view(b, n).mean(0)
+            alpha = 1.0 - (1.0 - 1.0 / site.rate_tau) ** t
+            site.rate = (site.rate * (1.0 - alpha) + alpha * act).clamp(site.rate_floor, site.rate_ceiling)
         self.fired[i].add_((gate == 0).sum())
         # forced to fire (const 2) or shut off while active; a held shut-off has const 0, so the
         # gate and the activity tell it apart from the dead zone
@@ -511,7 +607,7 @@ class ScanEnergy:
         if tracing:
             if self.trace_mode == "setpoint":
                 # energy after the token's activity cost, before the fire / shut-off reset
-                e_after = c - self.doses[i][1] * (x.detach().float() / site.scale).abs()
+                e_after = c - dose[1] * (x.detach().float() / site.scale).abs()
                 self.trace[i] = (e_after - self.setpoint).abs().mean(-1)
                 self.trace_signed[i] = (e_after - self.setpoint).mean(-1)
             else:
@@ -519,7 +615,8 @@ class ScanEnergy:
         out = out.reshape(t, b, n).transpose(0, 1)
         return out[:, 0] if one_step else out
 
-    def _kl_grad(self, i: int, x: Tensor, gate: Tensor, const: Tensor, t: int, b: int, n: int) -> Tensor:
+    def _kl_grad(self, i: int, x: Tensor, gate: Tensor, const: Tensor, t: int, b: int, n: int,
+                 mm: Tensor | None = None) -> Tensor:
         """Both KLs on this call's soft count, their value kept in kl_terms; returns d KL / d x."""
         site = self.sites[i]
         u_prec = self.precision if self.unit_precision is None else self.unit_precision
@@ -528,7 +625,8 @@ class ScanEnergy:
         # would recompute the whole layer (OOM on the trainer's first trained step)
         with torch.enable_grad(), torch.autograd.graph.saved_tensors_hooks(lambda v: v, lambda v: v):
             xs = x.float().requires_grad_(True)
-            soft = soft_active(xs.abs() / (site.scale * site.mean), KL_THRESHOLD, KL_WIDTH)
+            mean = site.mean if mm is None else site.mean * mm.to(xs.dtype)  # (b * n,) per row
+            soft = soft_active(xs.abs() / (site.scale * mean), KL_THRESHOLD, KL_WIDTH)
             act = (soft * gate.float() + (const != 0).float()).reshape(t, b, n).reshape(t * b, n)
             if self.densities[i] is None:
                 lo, hi = DENSITY_RANGE
@@ -548,6 +646,10 @@ class ScanEnergy:
                     kl = kl + u_prec * unit_kl(act, d)
             (g,) = torch.autograd.grad(kl, xs)
         self.kl_terms.append(kl.detach())
+        if self.precision_mult is not None:
+            pm = self.precision_mult.to(device=g.device, dtype=g.dtype).reshape(-1)
+            assert pm.numel() in (1, b), f"precision_mult has {pm.numel()} entries, expected 1 or {b}"
+            g = g * (pm.repeat_interleave(n) if pm.numel() == b else pm)
         return g
 
     def _hook(self, i: int):

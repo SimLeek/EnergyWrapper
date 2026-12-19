@@ -1,8 +1,8 @@
 """Delayed recall with a growing delay: how long a memory can BasicRNN build with one-step backprop, and
 where does energy break it?
 
-    python examples/energy_rnn/delay.py --init zero --energy site --dose 1 --cal CAL.json --out OUT.jsonl
-    python examples/energy_rnn/delay.py --init random --energy none --cal-out CAL.json --out OUT.jsonl  # reference
+    python example/ensemble/delay.py --init zero --energy site --dose 1 --cal CAL.json --out OUT.jsonl
+    python example/ensemble/delay.py --init random --energy none --cal-out CAL.json --out OUT.jsonl  # reference
 
 Input: random bits, one-hot (2), a fresh sequence every epoch (nothing to memorize). Target at step t: the
 input at t - k (steps before k carry no loss). One-step backprop, as train.py: the net has to build its own
@@ -10,7 +10,8 @@ timers (k = 1 first, then 2, 3, ...) rather than receive gradient through time. 
 after --advance consecutive epochs over 0.9 on a held-out sequence, k += 1 (up to --k-max). Chance is 0.5.
 
 Energy as train.py (make_energy); its site mean, KL density and natural rates come from this task's
-reference (random init, no energy, --cal-out), measured on its final test.
+reference (random init, no energy, --cal-out), measured on its final test; without --cal, the activation mean
+(train.activation_mean).
 
 Logged per epoch: each model's k and test accuracy; at the end: each model's largest k passed and the
 epoch it passed each k, forced share, the rate shape (train.rate_stats), accuracy with energy off at the
@@ -30,9 +31,9 @@ import torch.nn.functional as F
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from ensemble_rnn import EnsembleBasicRNN  # noqa: E402
+from ensemble_rnn import ACTS, EnsembleBasicRNN  # noqa: E402
 from old_energy import OldEnergyEnsemble  # noqa: E402
-from train import DENSITY_RANGE, make_energy, rate_stats  # noqa: E402
+from train import DENSITY_RANGE, add_level_args, make_energy, make_level, rate_stats  # noqa: E402
 
 
 def bits(M: int, T: int, g: torch.Generator, dev) -> torch.Tensor:
@@ -42,10 +43,16 @@ def bits(M: int, T: int, g: torch.Generator, dev) -> torch.Tensor:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--init", choices=["zero", "seizure", "random"], required=True)
-    ap.add_argument("--energy", choices=["none", "old", "site", "natural", "lognormal"], required=True)
+    ap.add_argument("--energy", choices=["none", "old", "site", "natural", "lognormal", "self"], required=True)
     ap.add_argument("--dose", type=float, default=1.0)
     ap.add_argument("--sigma", type=float, default=1.0)
     ap.add_argument("--reactivity", type=float, help="setpoint error gradient (default ScanEnergy's; 0 = off)")
+    ap.add_argument("--rate-tau", type=float, default=1e4, help="self: steps the setpoint's running average spans")
+    ap.add_argument("--self-floor", type=float, default=0.1, help="self: lowest setpoint, x the site mean")
+    ap.add_argument("--self-ceiling", type=float, default=10.0, help="self: highest setpoint, x the site mean")
+    ap.add_argument("--mean-mult", type=float, default=1.0, help="x the site mean (sensitivity sweeps)")
+    ap.add_argument("--act", choices=list(ACTS), default="tanh", help="the hidden nonlinearity")
+    add_level_args(ap)
     ap.add_argument("--seeds", type=int, default=32)
     ap.add_argument("--seed0", type=int, default=0)
     ap.add_argument("--hidden", type=int, default=64)
@@ -53,20 +60,24 @@ def main() -> None:
     ap.add_argument("--T", type=int, default=150)
     ap.add_argument("--advance", type=int, default=5, help="consecutive epochs over 0.9 to move to k + 1")
     ap.add_argument("--k-max", type=int, default=40)
+    ap.add_argument("--quiet-epochs", type=int, default=0,
+                    help="task switch: first this many epochs on 'quiet' (loss = mean h^2, the hidden state silent: "
+                         "a task that wants no energy), then delay for --epochs")
     ap.add_argument("--cal", type=Path)
     ap.add_argument("--cal-out", type=Path)
     ap.add_argument("--device", default="cuda:0")
     ap.add_argument("--out", type=Path, required=True)
     a = ap.parse_args()
     dev = torch.device(a.device)
-    torch.manual_seed(a.seed0)  # energy's noise
     M, H = a.seeds, a.hidden
     seeds = [a.seed0 + j for j in range(M)]
-    model = EnsembleBasicRNN(M, 2, H, 2).to(dev)
+    model = EnsembleBasicRNN(M, 2, H, 2, a.act).to(dev)
     model.init(a.init, seeds)
     model.to(dev)
-    energy = make_energy(model, a.energy, a.dose, a.sigma, a.cal, "delay", a.seed0, dev, a.reactivity)
+    energy = make_energy(model, a.energy, a.dose, a.sigma, a.cal, "delay", a.seed0, dev, a.reactivity, a.rate_tau,
+                         (a.self_floor, a.self_ceiling), a.mean_mult, a.act, a.precision)
     opt = torch.optim.Adam(model.parameters(), lr=1e-3)
+    ctl = make_level(a, energy, M, dev, model, opt)
     g = torch.Generator().manual_seed(77_000 + a.seed0)
     X_te = bits(M, a.T, torch.Generator().manual_seed(88_000 + a.seed0), dev)
     k = torch.ones(M, dtype=torch.long, device=dev)
@@ -77,7 +88,7 @@ def main() -> None:
     fh.write(json.dumps({"kind": "config", **{kk: (str(v) if isinstance(v, Path) else v) for kk, v in vars(a).items()}}) + "\n")
     t0 = time.time()
 
-    def run_seq(X, train: bool, keep_h: bool = False):
+    def run_seq(X, train: bool, keep_h: bool = False, quiet: bool = False):
         h = torch.zeros(M, H, device=dev)
         hit = torch.zeros(M, device=dev)
         cnt = torch.zeros(M, device=dev)
@@ -90,13 +101,20 @@ def main() -> None:
                 energy.reset()
             with torch.set_grad_enabled(train):
                 out, h = model.step(X[:, t], h)
-                loss = (F.cross_entropy(out, y, reduction="none") * live).sum()
+                loss_m = h.pow(2).mean(1) if quiet else F.cross_entropy(out, y, reduction="none") * live
+                loss = loss_m.sum()
                 if train and isinstance(energy, OldEnergyEnsemble):
                     loss = loss + energy.aux_loss
             if train:
                 opt.zero_grad(set_to_none=True)
-                loss.backward()
+                if ctl is not None:
+                    ctl.backward(loss)
+                else:
+                    loss.backward()
                 opt.step()
+                if ctl is not None:
+                    ctl.after_opt()
+                    ctl.step(loss_m)
             with torch.no_grad():
                 hit += (out.argmax(-1) == y).float() * live
                 cnt += live
@@ -108,15 +126,33 @@ def main() -> None:
         st = None
         if energy is not None:
             energy.enabled = energy_on
+            energy.adapt_rates = False
+            if ctl is not None:
+                ctl.center()
             st = [None if s is None else s.clone() for s in energy.states]
         res = run_seq(X, train=False, keep_h=keep_h)
         if energy is not None:
             energy.enabled = True
+            energy.adapt_rates = True
+            if ctl is not None:
+                ctl.resume()
             for s, s0 in zip(energy.states, st):
                 if s is not None and s0 is not None:
                     s.copy_(s0)
         return res
 
+    for ep in range(a.quiet_epochs):  # the task switch's first task: keep the hidden state silent
+        run_seq(bits(M, a.T, g, dev), train=True, quiet=True)
+        qrow = {"kind": "quiet_epoch", "epoch": ep}
+        if energy is not None:
+            qrow["forced"] = round(energy.forced_share(), 6)
+        _, hs_q = evaluate(X_te, keep_h=True)
+        if energy is not None:
+            energy.forced_share()
+        qrow["mean_abs_h"] = [round(float(v), 5) for v in hs_q.mean((0, 2))]
+        if ctl is not None and ep % 10 == 0:
+            qrow.update(ctl.quantiles())
+        fh.write(json.dumps(qrow) + "\n")
     forced = 0.0
     for ep in range(a.epochs):
         run_seq(bits(M, a.T, g, dev), train=True)
@@ -131,7 +167,10 @@ def main() -> None:
             passed[j].append(ep)
         k = k + adv.long()
         consec = torch.where(adv, torch.zeros_like(consec), consec)
-        fh.write(json.dumps({"kind": "epoch", "epoch": ep, "k": k.tolist(), "acc": [round(float(v), 4) for v in acc]}) + "\n")
+        erow = {"kind": "epoch", "epoch": ep, "k": k.tolist(), "acc": [round(float(v), 4) for v in acc]}
+        if ctl is not None and ep % 10 == 0:
+            erow.update(ctl.quantiles())
+        fh.write(json.dumps(erow) + "\n")
         if ep % 100 == 0:
             kp = torch.tensor([len(p) for p in passed]).float()
             print(f"ep {ep}: k passed mean {kp.mean():.2f} max {kp.max():.0f} {time.time() - t0:.0f}s", flush=True)
@@ -142,7 +181,12 @@ def main() -> None:
     rates = (mean_abs / model_mean.clamp_min(1e-12)).cpu()
     duty = (hs > 0.1 * model_mean[None]).float().mean(0).cpu()
     kp = [len(p) for p in passed]
-    fh.write(json.dumps({
+    extra = {} if ctl is None else ctl.stats()
+    if not isinstance(energy, OldEnergyEnsemble) and energy is not None and energy.sites[0].rate_tau is not None:  # where self-set setpoints settled
+        sp = energy.sites[0].rate.view(M, H).cpu()
+        extra |= {"setpoint_stats": [rate_stats(sp[j]) for j in range(M)],
+                 "setpoints": [[round(float(v), 4) for v in sp[j]] for j in range(M)]}
+    fh.write(json.dumps({**extra,
         "kind": "end", "seconds": round(time.time() - t0, 1), "k_passed": kp, "passed_epochs": passed,
         "k_now": k.tolist(), "acc_on": [round(float(v), 4) for v in acc_on], "acc_off": [round(float(v), 4) for v in acc_off],
         "forced_train": round(forced, 6), "model_mean_abs_h": [round(float(v), 5) for v in model_mean[:, 0]],

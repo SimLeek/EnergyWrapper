@@ -55,7 +55,7 @@ def main() -> None:
                 "one_class": sum(r["one_class"]), "dead": st.mean(r["dead_share"]),
                 "forced": r["forced_train"], "silent": mean_key(rs, "silent"), "log10_sd": mean_key(rs, "log10_sd"),
                 "skew": mean_key(rs, "skew"), "log_skew": mean_key(rs, "log_skew")})
-    order = {"none": 0, "site": 1, "natural": 2, "lognormal": 3}
+    order = {"none": 0, "old": 1, "site": 2, "natural": 3, "lognormal": 4, "self": 5}
     rows.sort(key=lambda r: (r["variant"], r["task"], r["init"], order[r["energy"]], r["dose"]))
     hdr = "| variant | task | arm | seeds | acc on | 10th pct | acc off | met crit | crit epoch | one class | dead | forced | silent | log10 sd | skew | log skew |"
     print(hdr)

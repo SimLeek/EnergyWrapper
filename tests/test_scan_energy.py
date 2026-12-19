@@ -531,3 +531,214 @@ def test_per_row_rates_must_match_the_batch():
 
 def test_forced_share_before_any_call_is_zero():
     assert ScanEnergy([ScanSite(nn.Identity(), mean=0.5)]).forced_share() == 0.0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+
+
+def _self_run(levels, steps, tau=50.0, floor=0.1, ceiling=10.0, rows_independent=False, b=1):
+    """Steady activity at `levels` x the site mean, one token per call (an RNN), with self-set setpoints."""
+    site = ScanSite(nn.Identity(), mean=1.0, rate_tau=tau, rate_floor=floor, rate_ceiling=ceiling)
+    en = ScanEnergy([site])
+    en.rows_independent = rows_independent
+    h = torch.tensor(levels).expand(b, 1, len(levels)).clone()
+    outs = [site.module(h) for _ in range(steps)]
+    return site, en, torch.cat(outs, 1)
+
+
+def test_self_set_setpoints_start_at_the_site_setpoint_and_settle_at_each_neurons_rate():
+    """Neurons steady at 3x, 1x and 0.3x the site mean: the setpoints start at 1 and settle near each
+    neuron's own rate, so energy then leaves all three alone (as per-neuron setpoints copied from a
+    reference do, test_per_neuron_rates_leave_each_neuron_at_its_own_rate_alone)."""
+    site, _, out = _self_run([3.0, 1.0, 0.3], steps=1500)
+    assert site.rate.shape == (3,)
+    torch.testing.assert_close(site.rate, torch.tensor([3.0, 1.0, 0.3]), rtol=0.1, atol=0.0)
+    h = torch.tensor([3.0, 1.0, 0.3])
+    assert torch.all(out[0, -200:] == h)  # settled: no neuron forced or shut off
+
+
+def test_self_set_setpoints_hold_their_bounds_for_dead_and_runaway_neurons():
+    site, _, out = _self_run([0.0, 1.0, 100.0], steps=1500)
+    assert site.rate[0] >= 0.1 and site.rate[2] <= 10.0
+    assert out[0, -300:, 0].abs().max() > 0  # a dead neuron is still forced to fire at the floor
+    assert out[0, -300:, 2].min() < 100.0  # a runaway one is still shut off at the ceiling
+
+
+def test_self_set_setpoints_are_per_row_for_independent_models_and_frozen_when_not_adapting():
+    site, en, _ = _self_run([2.0, 0.5], steps=10, rows_independent=True, b=3)
+    assert site.rate.shape == (6,)
+    before = site.rate.clone()
+    en.adapt_rates = False
+    site.module(torch.full((3, 4, 2), 2.0))
+    torch.testing.assert_close(site.rate, before)
+
+
+def test_self_set_setpoints_train_without_autograd_errors():
+    site = ScanSite(nn.Linear(4, 6), mean=0.5, rate_tau=20.0)
+    en = ScanEnergy([site])
+    x = torch.randn(2, 5, 4)
+    for _ in range(3):
+        site.module(x).pow(2).sum().backward()
+    assert site.rate.shape == (6,) and bool(torch.isfinite(site.rate).all())
+
+
+def test_self_set_bounds_must_hold_the_start():
+    site = ScanSite(nn.Identity(), mean=1.0, rate_tau=10.0, rate_floor=1.5)
+    ScanEnergy([site])
+    with pytest.raises(AssertionError):
+        site.module(torch.ones(1, 2, 3))
+
+
+def _level_run(h, level, seed=0):
+    site = ScanSite(nn.Identity(), mean=1.0, level=level)
+    en = ScanEnergy([site])
+    en.rows_independent = True
+    torch.manual_seed(seed)
+    return torch.cat([site.module(h) for _ in range(200)], 1)
+
+
+def test_level_scales_the_setpoints_not_the_dose():
+    """Activity L x as large at level L gives exactly L x the output of level 1 (same noise): the level
+    moves where the setpoints sit, energy's decisions are unchanged."""
+    h = torch.tensor([[[0.2, 1.0, 4.0]], [[0.5, 0.5, 0.5]]])  # (b=2, 1, 3)
+    lv = torch.tensor([3.0, 0.01])
+    out1 = _level_run(h, None)
+    outl = _level_run(h * lv.view(2, 1, 1), lv)
+    torch.testing.assert_close(outl, out1 * lv.view(2, 1, 1))
+
+
+def test_level_near_zero_shuts_ordinary_activity_off():
+    """At level 1e-4 ordinary activity is far above every setpoint: energy shuts it off (the near-0 start
+    an outer controller has to climb out of)."""
+    h = torch.full((1, 1, 8), 0.5)
+    out = _level_run(h, torch.tensor([1e-4]))
+    assert out[:, -50:].abs().max() < 1e-3
+
+
+def test_level_per_row_with_self_set_setpoints_settles_relative_to_the_level():
+    """Self-set setpoints are relative to the level: a row at level 2 with activity 2 x mean settles at 1."""
+    site = ScanSite(nn.Identity(), mean=1.0, rate_tau=50.0, level=torch.tensor([2.0, 1.0]))
+    en = ScanEnergy([site])
+    en.rows_independent = True
+    h = torch.tensor([[[2.0, 2.0]], [[1.0, 1.0]]])
+    for _ in range(1500):
+        site.module(h)
+    torch.testing.assert_close(site.rate, torch.ones(4), rtol=0.1, atol=0.0)
+
+
+def _col_dose(M, seed=1, device="cpu"):
+    g = torch.Generator().manual_seed(seed)
+    m = torch.rand(M, generator=g) * 2
+    return torch.tensor([0.4, 0.3, 0.01, 0.001])[:, None] * m[None, :], m
+
+
+def test_reference_dose_per_column_matches_scalar_dose_column_by_column():
+    h, e, noise, _ = _inputs(M=6)
+    dose, _ = _col_dose(6)
+    g, c = energy_scan_reference(h, e.clone(), noise, dose)
+    for j in range(6):
+        gj, cj = energy_scan_reference(h[:, j:j + 1], e[j:j + 1].clone(), noise[:, j:j + 1], dose[:, j])
+        torch.testing.assert_close(g[:, j:j + 1], gj)
+        torch.testing.assert_close(c[:, j:j + 1], cj)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+
+
+def test_triton_dose_per_column_matches_reference():
+    h, e, noise, _ = _inputs(T=33, M=3000, device="cuda")
+    dose, _ = _col_dose(3000, device="cuda")
+    dose = dose.cuda()
+    e1, e2 = e.clone(), e.clone()
+    g1, k1, c1 = energy_scan(h, e1, noise, dose, want_c=True)
+    g2, k2, c2 = energy_scan_reference(h, e2, noise, dose, want_c=True)
+    torch.testing.assert_close(g1, g2)
+    torch.testing.assert_close(k1, k2)
+    torch.testing.assert_close(c1, c2)
+    torch.testing.assert_close(e1, e2)
+
+
+def _dose_run(h, dose_mult=None, set_dose=1.0, reactivity=None, steps=100):
+    site = ScanSite(nn.Identity(), mean=1.0, dose_mult=dose_mult)
+    en = ScanEnergy([site])
+    en.rows_independent = True
+    en.set_dose(set_dose, set_dose)
+    if reactivity is not None:
+        en.reactivity = reactivity
+    torch.manual_seed(0)
+    x = h.clone().requires_grad_(True)
+    outs = [site.module(x) for _ in range(steps)]
+    out = torch.cat(outs, 1)
+    out.sum().backward()
+    return out.detach(), x.grad
+
+
+def test_dose_mult_equals_set_dose_and_per_row_equals_shared():
+    """dose_mult m (one value, or m for every row) is set_dose(m, m): same outputs, same setpoint gradient."""
+    h = torch.tensor([[[0.2, 1.0, 4.0]], [[0.5, 0.0, 0.9]]])  # (b=2, 1, 3)
+    o_set, g_set = _dose_run(h, set_dose=0.3)
+    o_one, g_one = _dose_run(h, dose_mult=torch.tensor(0.3))
+    o_row, g_row = _dose_run(h, dose_mult=torch.tensor([0.3, 0.3]))
+    torch.testing.assert_close(o_one, o_set)
+    torch.testing.assert_close(g_one, g_set)
+    torch.testing.assert_close(o_row, o_set)
+    torch.testing.assert_close(g_row, g_set)
+
+
+def test_dose_mult_per_row_changes_only_its_row():
+    """Row 0 at dose 0.3, row 1 at 1: row 1 is what dose 1 gives it, row 0 differs (rows are separate models)."""
+    h = torch.tensor([[[0.2, 1.0, 4.0]], [[0.5, 0.0, 0.9]]])
+    o_mix, _ = _dose_run(h, dose_mult=torch.tensor([0.3, 1.0]))
+    o_1, _ = _dose_run(h)
+    o_03, _ = _dose_run(h, set_dose=0.3)
+    torch.testing.assert_close(o_mix[1], o_1[1])
+    torch.testing.assert_close(o_mix[0], o_03[0])
+    assert not torch.equal(o_03[0], o_1[0])
+
+
+def _knob_run(h, mean=1.0, mean_mult=None, precision_mult=None, parts=None, inject=True, upstream=1.0,
+              steps=100):
+    """Like _dose_run, with the per-model mean and KL weight, and the backward limited to some of energy's
+    gradients (parts) or to none (inject False); upstream 0 leaves energy's gradients alone."""
+    site = ScanSite(nn.Identity(), mean=mean, mean_mult=mean_mult, density=0.5)  # not measured: rows differ
+    en = ScanEnergy([site])
+    en.rows_independent = True
+    en.precision_mult = precision_mult
+    torch.manual_seed(0)
+    x = h.clone().requires_grad_(True)
+    out = torch.cat([site.module(x) for _ in range(steps)], 1)
+    en.inject, en.inject_parts = inject, parts
+    (out.sum() * upstream).backward()
+    return out.detach(), x.grad
+
+
+_H2 = torch.tensor([[[0.2, 1.0, 4.0]], [[0.5, 0.0, 0.9]]])  # (b=2, 1, 3)
+
+
+def test_mean_mult_equals_the_site_mean_per_row():
+    """mean_mult m is the site mean x m for that row: drive, decay and the KL's threshold (exploration is
+    capped at 0.001 either way here), outputs and gradients."""
+    o2, g2 = _knob_run(_H2, mean=2.0)
+    o1, g1 = _knob_run(_H2, mean=1.0)
+    o_all, g_all = _knob_run(_H2, mean_mult=torch.tensor([2.0, 2.0]))
+    o_mix, g_mix = _knob_run(_H2, mean_mult=torch.tensor([2.0, 1.0]))
+    torch.testing.assert_close(o_all, o2)
+    torch.testing.assert_close(g_all, g2)
+    torch.testing.assert_close(o_mix[0], o2[0])
+    torch.testing.assert_close(g_mix[0], g2[0])
+    torch.testing.assert_close(o_mix[1], o1[1])
+    torch.testing.assert_close(g_mix[1], g1[1])
+    assert not torch.equal(o2[0], o1[0])
+
+
+def test_energy_gradient_parts_add_up_and_precision_mult_scales_only_the_kl_per_row():
+    _, full = _knob_run(_H2)
+    _, task = _knob_run(_H2, inject=False)
+    _, kl = _knob_run(_H2, parts={"kl"}, upstream=0.0)
+    _, rest = _knob_run(_H2, parts={"sp", "wake"}, upstream=0.0)
+    torch.testing.assert_close(task + kl + rest, full)
+    assert kl.abs().sum() > 0
+    _, kl_pm = _knob_run(_H2, precision_mult=torch.tensor([3.0, 1.0]), parts={"kl"}, upstream=0.0)
+    torch.testing.assert_close(kl_pm, kl * torch.tensor([3.0, 1.0])[:, None, None])
+    _, rest_pm = _knob_run(_H2, precision_mult=torch.tensor([3.0, 1.0]), parts={"sp", "wake"}, upstream=0.0)
+    torch.testing.assert_close(rest_pm, rest)

@@ -32,6 +32,18 @@ to pass through the activation to reach the weights, and a dead ReLU passes none
 dead. In the ensemble RNN test, energy revived zero- and seizure-initialised RNNs with leaky ReLU,
 softplus and tanh, but zero-initialised ReLU stayed fully dead with or without it.
 
+## Ensemble RNN tests
+
+`example/ensemble/`: M seeds of BasicRNN trained side by side (one batch row per model), with no energy,
+the first energy system (`old`), or ScanEnergy (`energywrap/scan_energy.py`) at several setpoint kinds.
+- `train.py`: the train_example.py curriculum (sine, copy, char, rare, latch) from random, zero or seizure inits.
+- `delay.py`: delayed recall with a growing delay; `--quiet-epochs` first trains a task that wants a silent
+  hidden state (the task switch).
+- `level_control.py`, `self_tune.py`: energy's knobs moved per model by the task loss.
+- `summarize.py`, `rate_shape.py`: reading the logs.
+
+Results are in `docs/results/`.
+
 ## Self-tuning
 
 Energy's dose, activation mean and KL weight set per model from the task loss (being tested): methods and
