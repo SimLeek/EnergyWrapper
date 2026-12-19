@@ -23,6 +23,39 @@ Post training on a wrapped neural network:
 [![RNN plot](plots/rnn_error_plot_zero_copy_wrapped.png)]()
 I'm pretty sure they overfit, but they didn't output the same thing over and over again, unlike the other RNNs.
 
+## Supported activations
+
+Energy works on activations that keep a gradient below zero: tanh, leaky ReLU, softplus, GELU, SiLU and
+the like. Plain ReLU (and anything else that is flat at zero below zero) is not supported. Energy forces
+a neuron's output, but the gradient it sends back (the setpoint error and the wake gradient) still has
+to pass through the activation to reach the weights, and a dead ReLU passes none, so a dead neuron stays
+dead. In the ensemble RNN test, energy revived zero- and seizure-initialised RNNs with leaky ReLU,
+softplus and tanh, but zero-initialised ReLU stayed fully dead with or without it.
+
+## Possible research
+
+Ideas that came up while testing, not planned work.
+
+* **Energy on the pre-activation.** Energy currently sets a neuron's output directly, like setting its
+  firing rate. Pushing the pre-activation is closer to injecting current into a membrane, with the firing
+  rate following the activation's transfer function. What would change:
+  * forced values pass through the activation, so a saturating one caps them (forcing pre to 2 gives
+    tanh 0.96), which limits how hard energy can push against a seizure;
+  * exploration noise is damped wherever the activation's slope is small;
+  * activity becomes signed, so it has to be read as act(pre) rather than |pre|, and a too-quiet neuron's
+    setpoint push has to raise pre rather than |pre|;
+  * the layer mean becomes E|z| = 0.80 for every activation;
+  * the duplicate KL would compare pre-activations, not outputs, so it can miss neurons that differ before
+    the activation but give the same output;
+  * a layer-wide level scaling is no longer exact: before a nonlinearity, level x L no longer gives
+    output x L.
+* **Activations whose resting output isn't 0.** Energy charges for |output|, and shut-off means output 0.
+  Softplus rests above 0 (softplus(0) = 0.69, softplus(-3) = 0.05) and sigmoid rests at 0.5, so a quiet
+  neuron still pays for activity, and shut-off drives it to a value its activation never naturally reaches.
+  Activity could instead be read relative to the activation's resting value. This may explain why energy
+  made softplus worse on the RNN delay task (random start: 1.94 steps with energy vs 3.25 without), while
+  tanh and leaky ReLU, which rest at 0, were helped.
+
 ## Installation
 
 ### Local Development (Editable Install)
