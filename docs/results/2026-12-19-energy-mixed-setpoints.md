@@ -50,5 +50,28 @@ No energy: latch .978 / .974, delay 4.50. Fixed (out): latch .730 / .779, delay 
 - Without a tuner, mixed is the best delay seen without the switch (5.31 vs fixed 5.12, ~1 se) and after
   the switch is level with in_fixed (3.31 vs 3.38).
 - Latch h64 with mixed + actor-critic is .979, level with no energy (.974).
-- Open: with intervention near zero on these tasks, whether mixed setpoints still rescue the zero and
-  seizure inits (where energy took delay from 1.00 to 3.3-3.8) is untested.
+- Open at the time: with intervention near zero on these tasks, whether mixed setpoints still rescue the
+  zero and seizure inits. Answered below.
+
+## Rescue check: zero and seizure inits, delay 1000
+
+Data: Bee `~/results_data/energy_rnn/rescue_3018137` (summary `rescue_summary.py` one level up). Same code
+(3018137), dose 0.33, 32 seeds. Forced = share over the whole run.
+
+| arm | zero: k (max), se; forced | seizure: k (max), se; forced |
+|---|---|---|
+| no energy (dose_5c58f20) | 1.00 (1); 0 | 1.00 (1); 0 |
+| out, fixed (dose_5c58f20, older code) | 3.31 (5); .34 | 3.81 (5); .29 |
+| out, fixed | 3.44 (4), .09; .32 | 3.59 (5), .12; .30 |
+| in, fixed | 3.19 (4), .09; .002 | 3.22 (5), .14; .002 |
+| mixed, fixed | 3.19 (5), .10; .002 | 3.44 (4), .11; .002 |
+| mixed + actor-critic | 2.97 (4), .11; .002 | 2.94 (4), .10; .002 |
+
+k at delay 10 / 50 / 100 (zero): out 1.09 / 2.75 / 3.12; in 1.19 / 2.66 / 3.00; mixed 1.22 / 2.81 / 3.06;
+mixed + AC 1.19 / 2.72 / 2.91. Setpoint (log10) at the end: out −1.00 (floor) on both inits; in and mixed
++0.14; mixed + AC +0.89 (zero), +0.66 (seizure).
+
+- Every setpoint source rescues both inits from 1.00. Output setpoints end highest (3.44 / 3.59) and end
+  at the floor with ~30% forcing; input and mixed reach 3.2-3.4 with .002 forcing over the run, so the
+  rescue is done early with little intervention. Mixed vs input: level on zero, +0.22 on seizure (~1.2 se).
+- The actor-critic is lowest on both inits with mixed setpoints (2.97 / 2.94).
