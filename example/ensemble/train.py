@@ -155,7 +155,7 @@ def add_level_args(ap) -> None:
     ap.add_argument("--meta-trace", type=float, default=0.99, help="meta_kl_trace: the trace's decay per step")
     ap.add_argument("--meta-lr", type=float, default=1e-3, help="meta_kl: Adam step on log KL weight per step")
     ap.add_argument("--ac-window", type=int, default=100, help="actor-critic: steps per action")
-    ap.add_argument("--ac-sigma-floor", type=float, default=0.05, help="actor-critic: least exploration sd")
+    ap.add_argument("--ac-sigma-floor", type=float, default=0.2, help="actor-critic: least exploration sd (0.2 from bounce_ba653c9)")
     ap.add_argument("--ac-mu-leak", type=float, default=0.0, help="actor-critic: pull toward the start per window")
     ap.add_argument("--ac-reset-ratio", type=float, default=0.0,
                     help="actor-critic: a window loss this many times its running average resets exploration and "

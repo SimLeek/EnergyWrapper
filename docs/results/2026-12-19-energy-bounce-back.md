@@ -116,3 +116,10 @@ tune_75c3ec2: fixed 5.12 (se .12), no energy 4.50.
   4.66-4.88, all within ~1.5 se of base.
 - No energy also loses ~2.3 delay steps to the quiet phase (4.50 → 2.19) with no forcing at all, so part
   of the loss is the network itself (the quiet task trains it toward silence), not energy.
+
+## Decision (user, 2026-12-19)
+
+- Keep the actor-critic on the activation mean with an exploration floor of 0.2 (now the default in
+  `self_tune.py` and `train.py --ac-sigma-floor`).
+- The network's own loss of plasticity after the quiet task is what sleep annealing already handles in
+  sili__new; no separate optimizer-reset work here.

@@ -118,7 +118,7 @@ class MetaKL:
 class ActorCritic:
     def __init__(self, energy, m: int, knobs: dict[str, tuple[float, float, float]], window: int = 100,
                  gamma: float = 0.9, sigma0: float = 0.3, lr_mu: float = 0.1, lr_sigma: float = 0.05,
-                 lr_critic: float = 0.05, seed: int = 0, device="cpu", sigma_floor: float = 0.05,
+                 lr_critic: float = 0.05, seed: int = 0, device="cpu", sigma_floor: float = 0.2,
                  mu_leak: float = 0.0, reset_ratio: float = 0.0):
         """knobs: name -> (start, lo, hi), multipliers."""
         self.energy, self.window, self.gamma = energy, window, gamma
