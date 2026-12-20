@@ -29,6 +29,11 @@ allowed, and only a neuron's own deviations move its energy. Rates are clipped t
 Self-set setpoints (ScanSite.rate_tau): no reference network. Each neuron's setpoint starts at the site's
 and follows its own activity as a running average over rate_tau tokens, clipped to [rate_floor,
 rate_ceiling]. The site mean can then be the activation's own E|act(z)|, z ~ N(0, 1) (tanh 0.556).
+What the average reads (ScanSite.rate_source, default "mixed"): energy's output, except that on a
+shut-off it counts the neuron's own activity. Reading the output alone traps a neuron after a quiet
+stretch (a low setpoint shuts it off, the shut-off reads as silence and holds the setpoint at its floor);
+reading the input alone copies the neuron, so energy almost never intervenes. RNN results:
+docs/results/2026-12-19-energy-mixed-setpoints.md and 2026-12-20-energy-final-verify.md.
 
 Per-model knobs, for an ensemble of models in the batch (rows_independent): ScanSite.level (setpoints),
 ScanSite.dose_mult (dose), ScanSite.mean_mult (activation mean) and ScanEnergy.precision_mult (KL weight),
@@ -315,7 +320,7 @@ class ScanSite:
     # "mixed" the output, except that an entry energy lowered (a shut-off) counts the neuron's own activity:
     # forced firing still counts, and a shut-off cannot hold its own setpoint down;
     # "blend" out + rate_blend x (mixed - out)
-    rate_source: str = "out"
+    rate_source: str = "mixed"
     # weight on "mixed" for rate_source "blend": a float, or (b,) one per batch row (rows_independent)
     rate_blend: float | Tensor = 0.0
     rate_floor: float = 0.1

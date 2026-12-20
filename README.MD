@@ -44,9 +44,23 @@ the first energy system (`old`), or ScanEnergy (`energywrap/scan_energy.py`) at 
 
 Results are in `docs/results/`.
 
+## Defaults and alternatives
+
+Default: self-set per-neuron setpoints with `rate_source="mixed"` (energy's output, with a shut-off counting
+the neuron's own activity), fixed dose 0.33. It had the smallest worst-case loss across the RNN tests
+([docs/results/2026-12-20-energy-final-verify.md](docs/results/2026-12-20-energy-final-verify.md)).
+
+Alternatives for some situations:
+* **Actor-critic on the activation mean** (`self_tune.ActorCritic`, σ floor 0.2, output setpoints): best on
+  latch-like memory tasks and after a quiet task, but costs on delayed recall and left 19-29% of neurons
+  dead by the end of a long curriculum. Suited to a network that is annealed (sleep) regularly, where its
+  early-regime lock-in is undone; annealing does not revive shut-off neurons.
+* **Decaying actor-critic authority** (`authority_tau`, `rate_source="blend"`): the actor-critic since the
+  last `anneal()`, fading to the default as time since annealing grows. Untested with real annealing.
+
 ## Self-tuning
 
-Energy's dose, activation mean and KL weight set per model from the task loss (being tested): methods and
+Energy's dose, activation mean and KL weight set per model from the task loss: methods and
 sources in [docs/self-tuning-sources.md](docs/self-tuning-sources.md).
 
 ## Possible research

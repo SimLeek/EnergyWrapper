@@ -91,7 +91,7 @@ def activation_mean(act: str = "tanh") -> float:
 def make_energy(model, kind: str, dose: float, sigma: float, cal_path: Path | None, variant: str, seed0: int,
                 dev: torch.device, reactivity: float | None = None, rate_tau: float = 1e4,
                 self_bounds: tuple[float, float] = (0.1, 10.0), mean_mult: float = 1.0,
-                act: str = "tanh", precision: float | None = None, rate_source: str = "out") -> ScanEnergy | None:
+                act: str = "tanh", precision: float | None = None, rate_source: str = "mixed") -> ScanEnergy | None:
     """ScanEnergy on model.hidden, one batch row per model, setpoints of `kind` (module docstring)."""
     if kind == "none":
         return None
@@ -163,8 +163,10 @@ def add_level_args(ap) -> None:
     ap.add_argument("--ac-authority-tau", type=float, default=0.0,
                     help="actor-critic: its authority decays as exp(-steps / tau) since the start (0 = always full); "
                          "with --rate-source blend the setpoints move from output to mixed as it decays")
-    ap.add_argument("--rate-source", choices=["out", "in", "mixed", "blend"], default="out",
-                    help="self: the setpoint averages energy's output (forced firing counts) or its input")
+    ap.add_argument("--rate-source", choices=["out", "in", "mixed", "blend"], default="mixed",
+                    help="self: what the setpoint averages: energy's output, its input, mixed (output, a shut-off "
+                         "counts the neuron's own activity; default), or blend (output -> mixed with the "
+                         "actor-critic's authority)")
 
 
 class _Ctls:
