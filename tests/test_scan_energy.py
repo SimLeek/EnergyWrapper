@@ -764,3 +764,28 @@ def test_rate_source_in_lets_a_shut_off_neuron_raise_its_setpoint():
     assert float(r_out.max()) < 0.2  # its own silence holds the setpoint at the floor
     r_in, _ = _source_run("in")
     assert float(r_in.min()) > 0.8  # follows the neuron's own activity (1) instead
+    r_mix, _ = _source_run("mixed")
+    assert float(r_mix.min()) > 0.8  # a shut-off counts the neuron's own activity
+
+
+def _fire_run(source):
+    site = ScanSite(nn.Identity(), mean=1.0, cost=0.5)
+    en = ScanEnergy([site])
+    site.rate_tau, site.rate_floor, site.rate_source = 10.0, 0.1, source
+    en.set_dose(drive_scale=30.0, noise_scale=0.0)
+    with torch.no_grad():
+        site.module(torch.zeros(1, 1, 4))
+        site.rate = torch.full((4,), 0.1)
+        for _ in range(40):
+            y = site.module(torch.full((1, 5, 4), 0.01))  # a quiet neuron, forced to fire
+    en.remove()
+    return site.rate, y
+
+
+def test_rate_source_mixed_counts_forced_firing():
+    r_out, y = _fire_run("out")
+    assert float(y.min()) > 0.1  # forced to fire: 2 x its setpoint, far above its own 0.01
+    r_mix, _ = _fire_run("mixed")
+    assert torch.allclose(r_mix, r_out)  # the forced firing counts, as with "out"
+    r_in, _ = _fire_run("in")
+    assert float(r_in.max()) < float(r_out.min())  # "in" sees only the quiet neuron

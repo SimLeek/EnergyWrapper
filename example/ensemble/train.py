@@ -160,7 +160,7 @@ def add_level_args(ap) -> None:
     ap.add_argument("--ac-reset-ratio", type=float, default=0.0,
                     help="actor-critic: a window loss this many times its running average resets exploration and "
                          "critic (0 = never)")
-    ap.add_argument("--rate-source", choices=["out", "in"], default="out",
+    ap.add_argument("--rate-source", choices=["out", "in", "mixed"], default="out",
                     help="self: the setpoint averages energy's output (forced firing counts) or its input")
 
 
