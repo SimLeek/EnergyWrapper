@@ -160,7 +160,10 @@ def add_level_args(ap) -> None:
     ap.add_argument("--ac-reset-ratio", type=float, default=0.0,
                     help="actor-critic: a window loss this many times its running average resets exploration and "
                          "critic (0 = never)")
-    ap.add_argument("--rate-source", choices=["out", "in", "mixed"], default="out",
+    ap.add_argument("--ac-authority-tau", type=float, default=0.0,
+                    help="actor-critic: its authority decays as exp(-steps / tau) since the start (0 = always full); "
+                         "with --rate-source blend the setpoints move from output to mixed as it decays")
+    ap.add_argument("--rate-source", choices=["out", "in", "mixed", "blend"], default="out",
                     help="self: the setpoint averages energy's output (forced firing counts) or its input")
 
 
@@ -213,6 +216,7 @@ def make_level(a, energy, M: int, dev, model=None, opt=None) -> _Ctls | None:
         assert a.tune == "none" and a.level_ctl == "fixed" and a.dose_ctl == "fixed", "old energy has no knobs"
         return None
     ctls = []
+    assert a.rate_source != "blend" or a.tune.startswith("ac_"), "blend: the actor-critic's authority sets it"
     if a.tune.startswith("meta_kl"):
         ctls.append(MetaKL(energy, model, opt, M, trace=a.meta_trace if a.tune == "meta_kl_trace" else 0.0,
                            meta_lr=a.meta_lr, device=dev))
@@ -221,7 +225,7 @@ def make_level(a, energy, M: int, dev, model=None, opt=None) -> _Ctls | None:
         names = {"ac_dose": ["dose"], "ac_mean": ["mean"], "ac_dose_mean": ["dose", "mean"], "ac_kl": ["kl"]}[a.tune]
         ctls.append(ActorCritic(energy, M, {k: bounds[k] for k in names}, window=a.ac_window, seed=a.seed0,
                                 device=dev, sigma_floor=a.ac_sigma_floor, mu_leak=a.ac_mu_leak,
-                                reset_ratio=a.ac_reset_ratio))
+                                reset_ratio=a.ac_reset_ratio, authority_tau=a.ac_authority_tau))
     if not (a.level_ctl == "fixed" and a.level_start == 1.0):
         ctls.append(LevelController(energy.sites[0], M, a.level_ctl, a.level_start, a.level_window,
                                     a.level_sigma, a.level_lr, seed=a.seed0, device=dev))

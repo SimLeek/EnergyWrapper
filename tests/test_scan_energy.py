@@ -789,3 +789,20 @@ def test_rate_source_mixed_counts_forced_firing():
     assert torch.allclose(r_mix, r_out)  # the forced firing counts, as with "out"
     r_in, _ = _fire_run("in")
     assert float(r_in.max()) < float(r_out.min())  # "in" sees only the quiet neuron
+
+
+def test_rate_source_blend_runs_from_out_to_mixed():
+    r_out, _ = _source_run("out")
+    r_mix, _ = _source_run("mixed")
+    for w, ref in ((0.0, r_out), (1.0, r_mix)):
+        site = ScanSite(nn.Identity(), mean=1.0, cost=0.5)
+        en = ScanEnergy([site])
+        site.rate_tau, site.rate_floor, site.rate_source, site.rate_blend = 10.0, 0.1, "blend", w
+        en.set_dose(cost_scale=30.0, noise_scale=0.0)
+        with torch.no_grad():
+            site.module(torch.zeros(1, 1, 4))
+            site.rate = torch.full((4,), 0.1)
+            for _ in range(40):
+                site.module(torch.ones(1, 5, 4))
+        en.remove()
+        assert torch.allclose(site.rate, ref)

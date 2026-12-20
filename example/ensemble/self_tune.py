@@ -119,8 +119,12 @@ class ActorCritic:
     def __init__(self, energy, m: int, knobs: dict[str, tuple[float, float, float]], window: int = 100,
                  gamma: float = 0.9, sigma0: float = 0.3, lr_mu: float = 0.1, lr_sigma: float = 0.05,
                  lr_critic: float = 0.05, seed: int = 0, device="cpu", sigma_floor: float = 0.2,
-                 mu_leak: float = 0.0, reset_ratio: float = 0.0):
-        """knobs: name -> (start, lo, hi), multipliers."""
+                 mu_leak: float = 0.0, reset_ratio: float = 0.0, authority_tau: float = 0.0):
+        """knobs: name -> (start, lo, hi), multipliers. authority_tau > 0: the actor-critic's authority (how
+        far its knobs move from their start, 1 = all the way) decays as exp(-steps / authority_tau) since the
+        last anneal() (construction counts as one: a fresh network); with a "blend" setpoint source, the
+        setpoints' weight on "mixed" is 1 - authority. So a recently annealed network is tuned by the
+        actor-critic, one long past its last anneal runs a fixed dose with mixed setpoints."""
         self.energy, self.window, self.gamma = energy, window, gamma
         self.lr_mu, self.lr_sigma, self.lr_critic = lr_mu, lr_sigma, lr_critic
         self.sigma0, self.sigma_floor, self.mu_leak = sigma0, sigma_floor, mu_leak
@@ -141,7 +145,25 @@ class ActorCritic:
         self.cnt = 0
         self.s_prev: Tensor | None = None
         self.eps = torch.zeros_like(self.mu)
+        self.authority_tau = authority_tau
+        self.authority = torch.ones(m, device=device)
+        self.since = torch.zeros(m, device=device)  # steps since the last anneal, per model
         self._draw()
+
+    def anneal(self, which: Tensor | None = None) -> None:
+        """The network was just annealed (all models, or a bool mask (m,)): full authority again."""
+        if which is None:
+            self.since.zero_()
+        else:
+            self.since[which] = 0.0
+        self._authority()
+
+    def _authority(self) -> None:
+        if self.authority_tau > 0:
+            self.authority = torch.exp(-self.since / self.authority_tau)
+        site = self.energy.sites[0]
+        if site.rate_source == "blend":
+            site.rate_blend = 1.0 - self.authority
 
     def _draw(self) -> None:
         self.eps = torch.randn(self.mu.shape, generator=self.g).to(self.mu.device)
@@ -149,6 +171,7 @@ class ActorCritic:
 
     def _apply(self, th: Tensor) -> None:
         th = torch.maximum(torch.minimum(th, self.hi), self.lo)
+        th = self.mu0 + self.authority[None] * (th - self.mu0)
         for k, name in enumerate(self.names):
             _set(self.energy, name, th[k].exp())
 
@@ -158,6 +181,8 @@ class ActorCritic:
         self.cnt += 1
         if self.cnt < self.window:
             return
+        self.since += self.cnt
+        self._authority()
         s = (self.acc / self.cnt).clamp_min(1e-8).log()
         self.acc.zero_()
         self.cnt = 0
@@ -205,5 +230,6 @@ class ActorCritic:
             out[f"{name}_mult"] = [round(float(v), 6) for v in (lv * math.log(10)).exp()]
             out[f"{name}_sigma_med"] = round(float(self.log_sigma[k].exp().median()), 4)
         out["ac_critic_w_med"] = round(float(self.w.median()), 4)
+        out["ac_authority_med"] = round(float(self.authority.median()), 4)
         out["ac_resets_total"] = int(self.resets.sum())
         return out
