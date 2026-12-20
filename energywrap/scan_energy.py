@@ -1,5 +1,5 @@
 """The energy system from sili_quartz (sili_quartz/energy/energy_scan.py, ScanEnergy), self-contained.
-Synced with sili_quartz 75c3ec2.
+Synced with sili_quartz d05a834.
 
 Each neuron of a site (a module's output, (B, T, n) or (B, n) per step) keeps an energy e per batch row:
 
