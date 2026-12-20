@@ -48,7 +48,8 @@ Results are in `docs/results/`.
 
 Default: self-set per-neuron setpoints with `rate_source="mixed"` (energy's output, with a shut-off counting
 the neuron's own activity), fixed dose 0.33. It had the smallest worst-case loss across the RNN tests
-([docs/results/2026-12-20-energy-final-verify.md](docs/results/2026-12-20-energy-final-verify.md)).
+([docs/results/2026-12-20-energy-final-verify.md](docs/results/2026-12-20-energy-final-verify.md));
+the decision and its gains over earlier versions: [docs/results/2026-12-20-energy-default-decision.md](docs/results/2026-12-20-energy-default-decision.md).
 
 Alternatives for some situations:
 * **Actor-critic on the activation mean** (`self_tune.ActorCritic`, σ floor 0.2, output setpoints): best on
