@@ -758,12 +758,10 @@ def _source_run(source):
     return site.rate, y
 
 
-def test_rate_source_in_lets_a_shut_off_neuron_raise_its_setpoint():
+def test_rate_source_mixed_lets_a_shut_off_neuron_raise_its_setpoint():
     r_out, y_out = _source_run("out")
     assert float(y_out.abs().max()) < 0.5  # shut off: activity reads 10x its floor setpoint
     assert float(r_out.max()) < 0.2  # its own silence holds the setpoint at the floor
-    r_in, _ = _source_run("in")
-    assert float(r_in.min()) > 0.8  # follows the neuron's own activity (1) instead
     r_mix, _ = _source_run("mixed")
     assert float(r_mix.min()) > 0.8  # a shut-off counts the neuron's own activity
 
@@ -787,8 +785,6 @@ def test_rate_source_mixed_counts_forced_firing():
     assert float(y.min()) > 0.1  # forced to fire: 2 x its setpoint, far above its own 0.01
     r_mix, _ = _fire_run("mixed")
     assert torch.allclose(r_mix, r_out)  # the forced firing counts, as with "out"
-    r_in, _ = _fire_run("in")
-    assert float(r_in.max()) < float(r_out.min())  # "in" sees only the quiet neuron
 
 
 def test_rate_source_blend_runs_from_out_to_mixed():

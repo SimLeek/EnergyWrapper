@@ -316,7 +316,7 @@ class ScanSite:
     # safe (a new tensor per call).
     rate_tau: float | None = None
     # what the self-set setpoint averages: "out" energy's output (forced firing counts, a shut-off counts as
-    # silence), "in" energy's input (the neuron's own activity, so a shut-off cannot hold its own setpoint down),
+    # silence),
     # "mixed" the output, except that an entry energy lowered (a shut-off) counts the neuron's own activity:
     # forced firing still counts, and a shut-off cannot hold its own setpoint down;
     # "blend" out + rate_blend x (mixed - out)
@@ -602,10 +602,9 @@ class ScanEnergy:
         if site.rate_tau is not None and self.adapt_rates and not recompute:
             # running average of each neuron's output activity over the site mean, t tokens at once; a new
             # tensor (the old one is saved for this call's backward)
-            assert site.rate_source in ("out", "in", "mixed", "blend"), site.rate_source
+            assert site.rate_source in ("out", "mixed", "blend"), site.rate_source  # "in" removed 2026-12-20
             own = x if rate is None else x * rate
-            src = own if site.rate_source == "in" else out
-            act = (src.detach().float() / site.scale).abs()
+            act = (out.detach().float() / site.scale).abs()
             if site.rate_source in ("mixed", "blend"):
                 own_a = (own.detach().float() / site.scale).abs()
                 mixed = torch.where(gate == 0, torch.maximum(act, own_a), act)

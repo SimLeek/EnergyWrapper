@@ -163,7 +163,7 @@ def add_level_args(ap) -> None:
     ap.add_argument("--ac-authority-tau", type=float, default=0.0,
                     help="actor-critic: its authority decays as exp(-steps / tau) since the start (0 = always full); "
                          "with --rate-source blend the setpoints move from output to mixed as it decays")
-    ap.add_argument("--rate-source", choices=["out", "in", "mixed", "blend"], default="mixed",
+    ap.add_argument("--rate-source", choices=["out", "mixed", "blend"], default="mixed",
                     help="self: what the setpoint averages: energy's output, its input, mixed (output, a shut-off "
                          "counts the neuron's own activity; default), or blend (output -> mixed with the "
                          "actor-critic's authority)")
